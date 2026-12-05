@@ -262,6 +262,8 @@ final class AICoachEngine: ObservableObject {
     private static let providerKey = "ai.provider"
     private static let modelKey = "ai.model"
     private static let consentKey = "ai.dataConsent"
+    /// Replies written with the strap log, so the chat can say so. For this run of the app only.
+    @Published private(set) var readLogReplies: Set<UUID> = []
     private static let customConnectedKey = "ai.customConnected"
     private static let onDeviceSignalsKey = "ai.includeOnDeviceSignals"
     private static let multimodalChartKey = "ai.multimodalChartEnabled"
@@ -730,10 +732,14 @@ final class AICoachEngine: ObservableObject {
     /// mutations don't hammer the store. Fire-and-forget; a store failure never blocks the UI — the
     /// in-memory transcript (what the user sees) is unaffected either way.
     private func persistMessages() {
-        // WHOOP-style memory: keep anything the Coach flagged with a "Memory:" line.
+        // WHOOP-style memory: keep anything the Coach flagged with a "Memory:" line, and any upgrade it noted.
         if let last = messages.last, last.role == .assistant {
-            for memory in Self.parseReply(last.text).memories {
+            let parsed = Self.parseReply(last.text)
+            for memory in parsed.memories {
                 CoachMemoryStore.shared.add(memory)
+            }
+            for note in parsed.improvements {
+                CoachImprovementStore.shared.add(note)
             }
         }
         let snapshot = messages
@@ -836,7 +842,13 @@ final class AICoachEngine: ObservableObject {
         // Include the user's data ONLY with explicit consent; otherwise send a note instead of numbers.
         var context = dataConsent ? await buildFullContext() : noConsentNote
         // Yoop: a question can ask for the activity log to be fixed, so it carries the log and how to propose.
-        if dataConsent, PuffinExperiment.whoopScoresEnabled { context += "\n\n" + (await repo.coachActivityBlock()) }
+        if dataConsent, PuffinExperiment.whoopScoresEnabled {
+            context += "\n\n" + (await repo.coachActivityBlock())
+            // And it is the app's improvement agent: what it may note and what the figures show.
+            context += "\n\n" + CoachImprovement.contextBlock(signals: await improvementSignals(),
+                                                               noted: CoachImprovementStore.shared.items)
+            context += "\n\n" + CoachDiagnostics.summaryBlock(await diagnosticsSummary())
+        }
         // K13: if the conversation overflows the sliding window, summarize the dropped middle so
         // the model retains context continuity. Best-effort; failure degrades to the old gap.
         await summarizeDroppedMiddleIfNeeded(key: key)
@@ -865,6 +877,27 @@ final class AICoachEngine: ObservableObject {
                     self.messages[lastIdx] = ChatMessage(
                         id: placeholder.id, role: .assistant, text: accumulated
                     )
+                }
+            }
+            // Yoop: asked for the strap log, answer again with it. Once only.
+            if dataConsent, PuffinExperiment.whoopScoresEnabled, Self.logsAllowed,
+               Self.asksForLogs(accumulated) {
+                accumulated = ""
+                if let lastIdx = messages.indices.last, messages[lastIdx].role == .assistant {
+                    messages[lastIdx] = ChatMessage(id: placeholder.id, role: .assistant, text: "")
+                }
+                readLogReplies.insert(placeholder.id)
+                // Read and cleaned off the main actor: the log is up to 2 MB.
+                let excerpt = await Task.detached(priority: .userInitiated) {
+                    LiveState.redactPii(CoachDiagnostics.excerpt(LiveState.scheduledExportText()))
+                }.value
+                wire = wireMessages(context: context + "\n\n" + CoachDiagnostics.logBlock(excerpt))
+                if wire.last?.role == .assistant { wire.removeLast() }
+                try await streamProvider(key: key, messages: wire) { delta in
+                    accumulated += delta
+                    if let lastIdx = self.messages.indices.last, self.messages[lastIdx].role == .assistant {
+                        self.messages[lastIdx] = ChatMessage(id: placeholder.id, role: .assistant, text: accumulated)
+                    }
                 }
             }
             // Finalize: trim whitespace. If the stream produced nothing, show "(no reply)".
@@ -1575,10 +1608,12 @@ final class AICoachEngine: ObservableObject {
         var memories: [CoachMemory] = []
         /// Changes to the activity log proposed on "Activity:" lines.
         var activities: [CoachActivityAction] = []
+        /// App upgrades noted on "Improve:" lines.
+        var improvements: [CoachImprovement] = []
     }
 
-    /// Pure: pull the "Replies:", "Options:", "Memory:" and "Activity:" lines out of a reply. A partial special
-    /// line while streaming is hidden too, so it never flashes up in the transcript.
+    /// Pure: pull the "Replies:", "Options:", "Memory:", "Activity:" and "Improve:" lines out of a reply. A
+    /// partial special line while streaming is hidden too, so it never flashes up in the transcript.
     nonisolated static func parseReply(_ text: String) -> ParsedReply {
         var kept: [String] = []
         var parsed = ParsedReply(body: "")
@@ -1603,6 +1638,12 @@ final class AICoachEngine: ObservableObject {
                 if let action = CoachActivityAction.parse(String(trimmed.dropFirst("activity:".count))) {
                     parsed.activities.append(action)
                 }
+            } else if lower.hasPrefix("improve:"), isImproveLine(lower.dropFirst("improve:".count)) {
+                if let note = CoachImprovement.parse(String(trimmed.dropFirst("improve:".count))) {
+                    parsed.improvements.append(note)
+                }
+            } else if lower.hasPrefix("need: log") || (lower.count > 4 && CoachDiagnostics.logRequest.hasPrefix(lower)) {
+                continue
             } else if lower.hasPrefix("memory:") {
                 let f = fields(trimmed.dropFirst("memory:".count))
                 if f.count >= 2 {
@@ -1624,6 +1665,78 @@ final class AICoachEngine: ObservableObject {
             .first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
         if rest.contains("|") { return ["add", "change", "remove"].contains(first) }
         return ["add", "change", "remove"].contains { $0.hasPrefix(first) }
+    }
+
+    /// Whether the wearer lets the Coach read the strap log (on unless switched off in the Coach menu).
+    nonisolated static let logsConsentKey = "ai.logsConsent"
+    nonisolated static var logsAllowed: Bool {
+        UserDefaults.standard.object(forKey: logsConsentKey) as? Bool ?? true
+    }
+
+    /// Whether a reply is the request for the strap log, and nothing else of substance.
+    nonisolated static func asksForLogs(_ text: String) -> Bool {
+        let lines = text.lowercased().components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"*`.").union(.whitespaces)) }
+            .filter { !$0.isEmpty }
+        return lines.first == CoachDiagnostics.logRequest
+    }
+
+    /// The app's own state for the diagnostics block.
+    private func diagnosticsSummary() async -> CoachDiagnostics.Summary {
+        let calendar = Calendar.current
+        let now = Date()
+        var days: [CoachDiagnostics.Day] = []
+        var newest = 0
+        if let store = await repo.storeHandle() {
+            for back in (0..<7).reversed() {
+                guard let day = calendar.date(byAdding: .day, value: -back, to: now) else { continue }
+                let from = Int(calendar.startOfDay(for: day).timeIntervalSince1970)
+                var samples = 0
+                for id in repo.importedReadIds {
+                    if let seen = try? await store.hrFingerprint(deviceId: id, from: from, to: from + 86_399) {
+                        samples = max(samples, seen.count)
+                        newest = max(newest, seen.maxTs)
+                    }
+                }
+                days.append(.init(day: Repository.localDayKey(day), hours: Double(samples) / 3600))
+            }
+        }
+        let rest = repo.activityRestingBpm
+        let reserve = StrainScorer.whoopCurveMaxHR - Double(rest)
+        return CoachDiagnostics.Summary(
+            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
+            lastData: newest > 0 ? Date(timeIntervalSince1970: TimeInterval(newest)) : nil,
+            days: days,
+            autoDetect: PuffinExperiment.autoDetectWorkoutsEnabled,
+            restingBpm: rest,
+            activeBpm: Int((Double(rest) + WhoopActivityDetector.activeReserveShare * reserve).rounded(.up)),
+            peakBpm: Int((Double(rest) + WhoopActivityDetector.peakReserveShare * reserve).rounded(.up)),
+            minMinutes: WhoopActivityDetector.minMinutes,
+            logsAllowed: Self.logsAllowed)
+    }
+
+    /// Whether what follows "improve:" is a note (whole, or still streaming in), so that an ordinary sentence
+    /// beginning "Improve:" stays in the reply.
+    private nonisolated static func isImproveLine(_ rest: Substring) -> Bool {
+        if rest.contains("|") { return true }
+        let first = rest.trimmingCharacters(in: .whitespaces)
+        return ["accuracy", "experience"].contains { $0.hasPrefix(first) }
+    }
+
+    /// What the figures say about where Yoop may be falling short, for the improvement block.
+    private func improvementSignals() async -> CoachImprovement.Signals {
+        let calendar = Calendar.current
+        let slept = Set(repo.days.filter { ($0.totalSleepMin ?? 0) > 0 }.map(\.day))
+        let nights = (0..<14).compactMap { calendar.date(byAdding: .day, value: -$0, to: Date()) }
+            .map { Repository.localDayKey($0) }
+        let unrated = await repo.workoutRows(days: 14).filter {
+            MuscleLoad.isRateable($0) && MuscleLoad.isStrength($0.sport) && repo.activityEffort($0) == nil
+        }.count
+        return CoachImprovement.Signals(
+            nightsWithoutSleep: nights.filter { !slept.contains($0) }.count,
+            unratedStrength: unrated,
+            learnedShapes: repo.taughtActivities.filter(\.wanted).count,
+            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
     }
 
     /// The one-line summary on a score screen's Coach pill (WHOOP's "Nice work, you gave yourself a long
