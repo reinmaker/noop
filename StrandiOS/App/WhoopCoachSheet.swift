@@ -2,6 +2,7 @@
 import SwiftUI
 import MarkdownUI
 import StrandDesign
+import WhoopProtocol
 
 /// WHOOP-style Coach: a sheet over the current screen. The Coach speaks first about the screen the
 /// wearer opened it from (`AICoachEngine.openWithScreenContext()`), offers quick replies, and takes
@@ -10,6 +11,7 @@ import StrandDesign
 struct WhoopCoachSheet: View {
     @EnvironmentObject private var coach: AICoachEngine
     @EnvironmentObject private var repo: Repository
+    @EnvironmentObject private var intelligence: IntelligenceEngine
     @Environment(\.dismiss) private var dismiss
 
     @StateObject private var voice = CoachVoiceInput()
@@ -17,6 +19,11 @@ struct WhoopCoachSheet: View {
     @FocusState private var composerFocused: Bool
     @State private var showFullCoach = false
     @State private var showMemory = false
+    /// Proposed activity changes already carried out, by message and position, so a card is used once.
+    @AppStorage("yoop.coachActivityApplied") private var appliedRaw = ""
+    /// The card being carried out, and what went wrong with one that was not.
+    @State private var applyingActivity: String?
+    @State private var activityProblems: [String: String] = [:]
 
     private static let starterPrompts = [
         "Why is my Recovery what it is today?",
@@ -170,6 +177,14 @@ struct WhoopCoachSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                     if !parts.options.isEmpty && message.id == coach.messages.last?.id {
                         optionCards(parts.options)
+                    }
+                    ForEach(Array(parts.activities.enumerated()), id: \.offset) { index, action in
+                        CoachActivityCard(action: action,
+                                          done: appliedKeys.contains("\(message.id.uuidString):\(index)"),
+                                          busy: applyingActivity == "\(message.id.uuidString):\(index)",
+                                          problem: activityProblems["\(message.id.uuidString):\(index)"]) {
+                            apply(action, key: "\(message.id.uuidString):\(index)")
+                        }
                     }
                     HStack(spacing: NoopMetrics.space4) {
                         Button {
@@ -364,6 +379,37 @@ struct WhoopCoachSheet: View {
 
     // MARK: Actions
 
+    private var appliedKeys: Set<String> { Set(appliedRaw.split(separator: ",").map(String.init)) }
+
+    /// Carry out a proposed activity change, then score the day again so Strain and the pages follow.
+    private func apply(_ action: CoachActivityAction, key: String) {
+        guard applyingActivity == nil, !appliedKeys.contains(key) else { return }
+        applyingActivity = key
+        activityProblems[key] = nil
+        Task {
+            let outcome = await repo.applyCoachActivity(action)
+            if outcome == .done {
+                appliedRaw = (appliedRaw.split(separator: ",").map(String.init) + [key]).suffix(100)
+                    .joined(separator: ",")
+                await intelligence.analyzeRecent()
+                await repo.refresh()
+            } else {
+                activityProblems[key] = Self.problem(outcome)
+            }
+            applyingActivity = nil
+        }
+    }
+
+    private static func problem(_ outcome: Repository.CoachActivityOutcome) -> String? {
+        switch outcome {
+        case .done: return nil
+        case .alreadySaved: return String(localized: "Already in your activities.")
+        case .notFound: return String(localized: "That activity was not found.")
+        case .readOnly: return String(localized: "Imported activities cannot be changed here.")
+        case .invalid: return String(localized: "Check the values and try again.")
+        }
+    }
+
     private func send(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !coach.sending else { return }
@@ -387,6 +433,113 @@ struct WhoopCoachSheet: View {
         } else {
             voice.startTranscribing { partial in draft = partial }
         }
+    }
+}
+
+/// A change to the activity log the Coach proposes: what, when, what the strap recorded over it, and one button
+/// that carries it out.
+private struct CoachActivityCard: View {
+    @EnvironmentObject private var repo: Repository
+    let action: CoachActivityAction
+    let done: Bool
+    let busy: Bool
+    let problem: String?
+    let apply: () -> Void
+    /// The strap's average and peak over the proposed times, nil until read or when it has none.
+    @State private var heart: (avg: Int, peak: Int)?
+    @State private var heartRead = false
+
+    private var title: LocalizedStringKey {
+        switch action.kind {
+        case .add: return "Add activity"
+        case .change: return "Change activity"
+        case .remove: return "Remove activity"
+        }
+    }
+
+    private var button: LocalizedStringKey {
+        switch action.kind {
+        case .add: return "Add"
+        case .change: return "Change"
+        case .remove: return "Remove"
+        }
+    }
+
+    private var when: String {
+        guard let from = action.start ?? action.target else { return "" }
+        let day = from.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated))
+        let start = from.formatted(date: .omitted, time: .shortened)
+        guard let end = action.end else { return "\(day), \(start)" }
+        return "\(day), \(start) - \(end.formatted(date: .omitted, time: .shortened))"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+            Text(title)
+                .textCase(.uppercase)
+                .font(WhoopStyle.smallLabel)
+                .foregroundStyle(StrandPalette.textTertiary)
+            HStack(spacing: NoopMetrics.space2) {
+                Image(systemName: sportSymbol(action.sport ?? ""))
+                    .font(WhoopStyle.icon)
+                    .frame(width: 30, height: 30)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(WhoopStyle.ringTrack))
+                VStack(alignment: .leading, spacing: 2) {
+                    if let sport = action.sport {
+                        Text(verbatim: sport).font(WhoopStyle.body)
+                    }
+                    Text(verbatim: when).font(WhoopStyle.caption).foregroundStyle(StrandPalette.textSecondary)
+                }
+            }
+            .foregroundStyle(StrandPalette.textPrimary)
+            if action.kind != .remove, heartRead {
+                Group {
+                    if let heart {
+                        Text("Heart rate avg \(heart.avg), peak \(heart.peak)")
+                    } else {
+                        Text("No strap heart rate for these times.")
+                    }
+                }
+                .font(WhoopStyle.caption)
+                .foregroundStyle(StrandPalette.textSecondary)
+            }
+            if let problem {
+                Text(verbatim: problem).font(WhoopStyle.caption).foregroundStyle(StrandPalette.statusCritical)
+            }
+            Button(action: apply) {
+                Group {
+                    if busy {
+                        ProgressView().controlSize(.small)
+                    } else if done {
+                        Label("Done", systemImage: "checkmark")
+                    } else {
+                        Text(button)
+                    }
+                }
+                .textCase(.uppercase)
+                .font(WhoopStyle.smallLabel)
+                .foregroundStyle(WhoopStyle.chipText)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, NoopMetrics.space2)
+                .background(RoundedRectangle(cornerRadius: 8).fill(WhoopStyle.chipFill))
+            }
+            .buttonStyle(.plain)
+            .disabled(done || busy)
+        }
+        .padding(WhoopStyle.compactPadding)
+        .frame(maxWidth: 300, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 16).fill(WhoopStyle.ringTrack.opacity(0.5)))
+        .overlay(RoundedRectangle(cornerRadius: 16)
+            .strokeBorder(WhoopStyle.reviewAccent.opacity(0.5), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+        .task(id: action) { await readHeart() }
+    }
+
+    private func readHeart() async {
+        guard let start = action.start, let end = action.end else { return }
+        let beats = await repo.hrSamples(from: Int(start.timeIntervalSince1970), to: Int(end.timeIntervalSince1970),
+                                         limit: 100_000).map(\.bpm).filter { $0 >= 30 && $0 <= 220 }
+        heart = beats.isEmpty ? nil : (beats.reduce(0, +) / beats.count, beats.max() ?? 0)
+        heartRead = true
     }
 }
 #endif
