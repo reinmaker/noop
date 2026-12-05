@@ -19,6 +19,8 @@ struct WhoopCoachSheet: View {
     @FocusState private var composerFocused: Bool
     @State private var showFullCoach = false
     @State private var showMemory = false
+    @State private var showImprovements = false
+    @AppStorage(AICoachEngine.logsConsentKey) private var logsAllowed = true
     /// Proposed activity changes already carried out, by message and position, so a card is used once.
     @AppStorage("yoop.coachActivityApplied") private var appliedRaw = ""
     /// The card being carried out, and what went wrong with one that was not.
@@ -49,6 +51,9 @@ struct WhoopCoachSheet: View {
         }
         .sheet(isPresented: $showMemory) {
             WhoopCoachMemoryView()
+        }
+        .sheet(isPresented: $showImprovements) {
+            WhoopImprovementsView()
         }
         .sheet(isPresented: $showFullCoach) {
             NavigationStack {
@@ -132,6 +137,14 @@ struct WhoopCoachSheet: View {
                 } label: {
                     Label("New conversation", systemImage: "square.and.pencil")
                 }
+                Toggle(isOn: $logsAllowed) {
+                    Label("Coach can read app logs", systemImage: "doc.text.magnifyingglass")
+                }
+                Button {
+                    showImprovements = true
+                } label: {
+                    Label("App suggestions", systemImage: "lightbulb")
+                }
                 Button {
                     showFullCoach = true
                 } label: {
@@ -177,6 +190,21 @@ struct WhoopCoachSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                     if !parts.options.isEmpty && message.id == coach.messages.last?.id {
                         optionCards(parts.options)
+                    }
+                    if coach.readLogReplies.contains(message.id) {
+                        Label("Read the app log", systemImage: "doc.text.magnifyingglass")
+                            .font(WhoopStyle.caption)
+                            .foregroundStyle(StrandPalette.textTertiary)
+                    }
+                    // Say what was noted, so a note is never made out of sight.
+                    ForEach(Array(parts.improvements.enumerated()), id: \.offset) { _, note in
+                        Button { showImprovements = true } label: {
+                            Label("Added to app suggestions: \(note.title)", systemImage: "lightbulb")
+                                .font(WhoopStyle.caption)
+                                .foregroundStyle(StrandPalette.textTertiary)
+                                .multilineTextAlignment(.leading)
+                        }
+                        .buttonStyle(.plain)
                     }
                     ForEach(Array(parts.activities.enumerated()), id: \.offset) { index, action in
                         CoachActivityCard(action: action,
