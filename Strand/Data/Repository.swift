@@ -3233,6 +3233,8 @@ final class Repository: ObservableObject {
     /// active strap id.
     func deleteWorkout(_ row: WorkoutRow) async {
         await forgetActivityEffort(startTs: row.startTs)
+        // One Yoop added from what it had learned and the wearer removed teaches it not to again.
+        await forgetLearnedActivity(row)
         if WorkoutSource.classify(row.source) == .detected {
             await dismissDetected(row)
             await rebuildStrainBook()
@@ -3344,6 +3346,20 @@ final class Repository: ObservableObject {
     private var autoDetectDismissedSpans: [String] {
         get { UserDefaults.standard.stringArray(forKey: Self.autoDetectDismissedKey) ?? [] }
         set { UserDefaults.standard.set(newValue, forKey: Self.autoDetectDismissedKey) }
+    }
+
+    /// Spans the detector has already offered or the wearer has dismissed, which nothing adds again.
+    var handledActivitySpans: [ClosedRange<Int>] {
+        (autoDetectDismissedSpans + dismissedDetectedSpans).compactMap { token in
+            let parts = token.split(separator: ":")
+            guard parts.count == 2, let a = Int(parts[0]), let b = Int(parts[1]), b >= a else { return nil }
+            return a...b
+        }
+    }
+
+    /// Mark an activity as one Yoop named by itself, so its type is not learned from until the wearer says.
+    func markAutoTyped(_ startSec: Int) {
+        autoTypedStarts = Array((autoTypedStarts + [startSec]).suffix(200))
     }
 
     /// Token for one auto-detect span (matches the detector's integer seconds).
@@ -3464,6 +3480,14 @@ final class Repository: ObservableObject {
             detectedDismissedTokens: dismissedDetectedSpans)
     }
 
+    /// The resting heart rate the activity rules measure from: the median of the last two weeks, so one low night
+    /// cannot move it.
+    var activityRestingBpm: Int {
+        let recent = days.suffix(14).compactMap(\.restingHr).sorted()
+        let latest = days.last(where: { $0.restingHr != nil })?.restingHr
+        return recent.isEmpty ? (latest ?? AutoWorkoutDetector.defaultRestingHR) : recent[recent.count / 2]
+    }
+
     /// Yoop: the activity bouts in the last `daysBack` days by `WhoopActivityDetector`, which keeps a bout
     /// through set breaks, against the median resting HR of the last two weeks (one low night cannot move
     /// it), with the wrist's motion to place the warm-up, never over a sleep or a saved workout other than
@@ -3478,9 +3502,7 @@ final class Repository: ObservableObject {
         guard samples.count >= 2 else { return [] }
         let newestSample = samples.map(\.ts).max() ?? 0
         let hr = samples.map { (ts: $0.ts, bpm: $0.bpm) }
-        let recent = days.suffix(14).compactMap(\.restingHr).sorted()
-        let latest = days.last(where: { $0.restingHr != nil })?.restingHr
-        let reference = recent.isEmpty ? (latest ?? AutoWorkoutDetector.defaultRestingHR) : recent[recent.count / 2]
+        let reference = activityRestingBpm
         let saved = await workoutRows().filter { !ignoring.contains($0.startTs) }
         let excluded = saved.map { $0.startTs...max($0.startTs, $0.endTs) }
             + sleeps.map { $0.effectiveStartTs...max($0.effectiveStartTs, $0.endTs) }
@@ -3518,8 +3540,9 @@ final class Repository: ObservableObject {
         let from = Int(Date().timeIntervalSince1970) - daysBack * 86_400
         let auto = Set(autoTypedStarts)
         let userTyped = Set(userTypedDetectedStarts)
+        let kept = activitiesKeptAsSaved
         let rows = await workoutRows(days: daysBack + 1).filter {
-            WorkoutSource.classify($0.source) == .manual && $0.startTs >= from
+            WorkoutSource.classify($0.source) == .manual && $0.startTs >= from && !kept.contains($0.startTs)
                 && (auto.contains($0.startTs) || userTyped.contains($0.startTs) || $0.sport == "Activity")
         }
         guard !rows.isEmpty else { return false }
@@ -3648,6 +3671,8 @@ final class Repository: ObservableObject {
                                                  startSec: found.startSec, endSec: found.endSec)
             }
         }
+        // Stretches shaped like ones the wearer had to add by hand.
+        if !restoring, await addLearnedActivities() { added = true }
         if added || reconciled || retyped { await refresh() }
         return added || reconciled || retyped
     }
@@ -3673,8 +3698,9 @@ final class Repository: ObservableObject {
         let from = Int(Date().timeIntervalSince1970) - daysBack * 86_400
         let auto = Set(autoTypedStarts)
         let userTyped = Set(userTypedDetectedStarts)
+        let kept = activitiesKeptAsSaved
         let rows = await workoutRows(days: daysBack + 1).filter {
-            WorkoutSource.classify($0.source) == .manual && $0.startTs >= from
+            WorkoutSource.classify($0.source) == .manual && $0.startTs >= from && !kept.contains($0.startTs)
                 && auto.contains($0.startTs) && !userTyped.contains($0.startTs)
         }
         var changed = false
@@ -3745,6 +3771,7 @@ final class Repository: ObservableObject {
         if detected {
             userTypedDetectedStarts = userTypedDetectedStarts.filter { $0 != row.startTs } + [row.startTs]
         }
+        await relearnActivity(startSec: row.startTs, endSec: row.endTs, sport: trimmed)
         await refresh()
     }
 

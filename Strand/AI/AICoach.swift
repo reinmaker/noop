@@ -834,7 +834,9 @@ final class AICoachEngine: ObservableObject {
         // full running history so follow-ups stay coherent; the context only needs to ride the
         // earliest user message.
         // Include the user's data ONLY with explicit consent; otherwise send a note instead of numbers.
-        let context = dataConsent ? await buildFullContext() : noConsentNote
+        var context = dataConsent ? await buildFullContext() : noConsentNote
+        // Yoop: a question can ask for the activity log to be fixed, so it carries the log and how to propose.
+        if dataConsent, PuffinExperiment.whoopScoresEnabled { context += "\n\n" + (await repo.coachActivityBlock()) }
         // K13: if the conversation overflows the sliding window, summarize the dropped middle so
         // the model retains context continuity. Best-effort; failure degrades to the old gap.
         await summarizeDroppedMiddleIfNeeded(key: key)
@@ -1571,10 +1573,12 @@ final class AICoachEngine: ObservableObject {
         /// Suggested activities from an "Options:" line: (name, why).
         var options: [(name: String, why: String)] = []
         var memories: [CoachMemory] = []
+        /// Changes to the activity log proposed on "Activity:" lines.
+        var activities: [CoachActivityAction] = []
     }
 
-    /// Pure: pull the "Replies:", "Options:" and "Memory:" lines out of a reply. A partial special line
-    /// while streaming is hidden too, so it never flashes up in the transcript.
+    /// Pure: pull the "Replies:", "Options:", "Memory:" and "Activity:" lines out of a reply. A partial special
+    /// line while streaming is hidden too, so it never flashes up in the transcript.
     nonisolated static func parseReply(_ text: String) -> ParsedReply {
         var kept: [String] = []
         var parsed = ParsedReply(body: "")
@@ -1595,6 +1599,10 @@ final class AICoachEngine: ObservableObject {
                     let why = parts.count > 1 ? parts[1].trimmingCharacters(in: junk) : ""
                     return (name, why)
                 }
+            } else if lower.hasPrefix("activity:"), isActivityLine(lower.dropFirst("activity:".count)) {
+                if let action = CoachActivityAction.parse(String(trimmed.dropFirst("activity:".count))) {
+                    parsed.activities.append(action)
+                }
             } else if lower.hasPrefix("memory:") {
                 let f = fields(trimmed.dropFirst("memory:".count))
                 if f.count >= 2 {
@@ -1607,6 +1615,15 @@ final class AICoachEngine: ObservableObject {
         }
         parsed.body = kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         return parsed
+    }
+
+    /// Whether what follows "activity:" starts a proposal (whole, or still streaming in), so that an ordinary
+    /// sentence beginning "Activity:" stays in the reply.
+    private nonisolated static func isActivityLine(_ rest: Substring) -> Bool {
+        let first = rest.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+            .first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        if rest.contains("|") { return ["add", "change", "remove"].contains(first) }
+        return ["add", "change", "remove"].contains { $0.hasPrefix(first) }
     }
 
     /// The one-line summary on a score screen's Coach pill (WHOOP's "Nice work, you gave yourself a long
