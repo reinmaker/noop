@@ -3513,10 +3513,27 @@ final class Repository: ObservableObject {
             motionSums[g.ts / 60] = (e.total + d, e.count + 1)
         }
         let motion = motionSums.mapValues { $0.total / Double($0.count) }
-        return WhoopActivityDetector.detect(hr: hr, restingBpm: reference, excluded: excluded, motion: motion)
+        // Light lifting sits under the exercise bar: look for its sets too.
+        var steps: [StepSample] = []
+        if let store = await storeHandle() {
+            for id in importedReadIds where steps.isEmpty {
+                steps = (try? await store.stepSamples(deviceId: id, from: from, to: now, limit: 400_000)) ?? []
+            }
+        }
+        let ticks = UnloggedActivity.ticksByMinute(steps.map { (ts: $0.ts, counter: $0.counter) })
+        let all = WhoopLiftingDetector.combine(
+            bouts: WhoopActivityDetector.detect(hr: hr, restingBpm: reference, excluded: excluded, motion: motion),
+            lifting: WhoopLiftingDetector.detect(hr: hr, restingBpm: reference, excluded: excluded, motion: motion,
+                                                 ticks: ticks),
+            ticks: ticks)
+        liftingBoutStarts.formUnion(all.liftingStarts)
+        return all.bouts
             .filter { Self.activityHasSettled(endSec: $0.endSec, now: now, newestSample: newestSample,
                                               settleSec: settleSec) }
     }
+
+    /// Starts of the bouts the last scans took for lifting, which are named Weightlifting rather than guessed.
+    private var liftingBoutStarts = Set<Int>()
 
     /// How long Yoop waits after an activity's last raised minute before it adds the activity and says so.
     /// Longer than the detector's five-minute bridge over a set break, so a pause in a session does not
@@ -3571,8 +3588,9 @@ final class Repository: ObservableObject {
                                                          durationMin: Double(bout.durationMin),
                                                          startHour: Self.localHour(bout.startSec),
                                                          history: history)
-                    sport = WhoopActivityTyper.refine(guess, shape: await activityStepShape(
-                        startSec: bout.startSec, endSec: bout.endSec)) ?? "Activity"
+                    sport = liftingBoutStarts.contains(bout.startSec) ? "Weightlifting"
+                        : WhoopActivityTyper.refine(guess, shape: await activityStepShape(
+                            startSec: bout.startSec, endSec: bout.endSec)) ?? "Activity"
                 }
                 await deleteWorkout(row)
                 dismissDetectedSuggestion(bout)
@@ -3657,8 +3675,9 @@ final class Repository: ObservableObject {
                                                  durationMin: Double(found.durationMin),
                                                  startHour: Self.localHour(found.startSec),
                                                  history: history ?? [])
-            let sport = WhoopActivityTyper.refine(guess, shape: await activityStepShape(
-                startSec: found.startSec, endSec: found.endSec)) ?? "Activity"
+            let sport = liftingBoutStarts.contains(found.startSec) ? "Weightlifting"
+                : WhoopActivityTyper.refine(guess, shape: await activityStepShape(
+                    startSec: found.startSec, endSec: found.endSec)) ?? "Activity"
             // Something else may have saved over this bout while its type was being guessed.
             guard !Self.savedActivityCovers(startSec: found.startSec, endSec: found.endSec,
                                             saved: await workoutRows(days: 3)) else { break }
