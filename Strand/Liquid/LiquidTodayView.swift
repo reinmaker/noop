@@ -777,7 +777,9 @@ struct LiquidTodayView: View {
         let shownDay = displayDay?.day
         let daysToShown = repo.strainDays.filter { d in shownDay.map { d.day <= $0 } ?? true }
         return VStack(spacing: WhoopStyle.rowGap) {
-            WhoopActivitiesCard(sleepMinutes: displayDay?.totalSleepMin, sleepStart: nil, sleepEnd: nil,
+            WhoopActivitiesCard(sleepMinutes: displayDay?.totalSleepMin,
+                                sleepStart: shownNightWindow?.start,
+                                sleepEnd: shownNightWindow?.end,
                                 workouts: workouts)
             WhoopDashboardSection(today: displayDay, days: daysToShown, steps: stepCount,
                                   calories: caloriesCount, vo2max: vo2max, appleStepsByDay: appleStepsByDay,
@@ -794,6 +796,12 @@ struct LiquidTodayView: View {
     private var lastNightWindow: (start: Date, end: Date)? {
         guard let night = SleepModel.nightWindows(repo.sleeps, last: 1).last,
               Date().timeIntervalSince1970 - TimeInterval(night.end) < 18 * 3600 else { return nil }
+        return (Date(timeIntervalSince1970: TimeInterval(night.start)), Date(timeIntervalSince1970: TimeInterval(night.end)))
+    }
+
+    /// The shown past day's night, so its SLEEP row carries the same start and end times as today's.
+    private var shownNightWindow: (start: Date, end: Date)? {
+        guard let day = displayDay?.day, let night = SleepModel.nightWindow(repo.sleeps, wakeDay: day) else { return nil }
         return (Date(timeIntervalSince1970: TimeInterval(night.start)), Date(timeIntervalSince1970: TimeInterval(night.end)))
     }
 
