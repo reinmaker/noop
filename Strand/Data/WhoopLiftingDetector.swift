@@ -34,10 +34,16 @@ enum WhoopLiftingDetector {
     static let widenLeadMinutes = 10
     static let widenHeldShare = 0.8
     static let widenUnderMinutes = 40
+    /// Minutes either side of a saved activity that are not read: a run's or a game's cool-down has the spikes,
+    /// the moving wrist and the few steps of lifting. On the wearer's days it was added as Weightlifting right
+    /// after runs (22 Oct, 9 Nov) and tennis (12 Nov).
+    static let besideActivityMinutes = 15
 
-    /// `motion` and `ticks` are per minute index (`ts / 60`); `excluded` are sleeps and saved activities.
+    /// `motion` and `ticks` are per minute index (`ts / 60`); `excluded` are sleeps, and `activities` the saved
+    /// activities, left out with `besideActivityMinutes` on each side.
     static func detect(hr: [(ts: Int, bpm: Int)], restingBpm: Int, excluded: [ClosedRange<Int>],
-                       motion: [Int: Double], ticks: [Int: Int]) -> [DetectedWorkout] {
+                       motion: [Int: Double], ticks: [Int: Int],
+                       activities: [ClosedRange<Int>] = []) -> [DetectedWorkout] {
         var sums: [Int: (total: Int, count: Int, peak: Int)] = [:]
         for s in hr where s.bpm >= 30 && s.bpm <= 220 {
             let m = s.ts / 60
@@ -49,7 +55,9 @@ enum WhoopLiftingDetector {
         func share(_ bpm: Double) -> Double { (bpm - rest) / reserve }
         func mean(_ m: Int) -> Double { sums[m].map { share(Double($0.total) / Double($0.count)) } ?? -1 }
         var blocked = Set<Int>()
-        for range in excluded where range.upperBound >= range.lowerBound {
+        let beside = besideActivityMinutes * 60
+        let padded = activities.map { ($0.lowerBound - beside)...($0.upperBound + beside) }
+        for range in excluded + padded where range.upperBound >= range.lowerBound {
             for m in (range.lowerBound / 60)...(range.upperBound / 60) { blocked.insert(m) }
         }
         func open(_ m: Int) -> Bool { sums[m] != nil && !blocked.contains(m) && (motion[m] ?? 0) >= motionG }

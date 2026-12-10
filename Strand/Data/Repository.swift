@@ -3523,8 +3523,11 @@ final class Repository: ObservableObject {
         let ticks = UnloggedActivity.ticksByMinute(steps.map { (ts: $0.ts, counter: $0.counter) })
         let all = WhoopLiftingDetector.combine(
             bouts: WhoopActivityDetector.detect(hr: hr, restingBpm: reference, excluded: excluded, motion: motion),
-            lifting: WhoopLiftingDetector.detect(hr: hr, restingBpm: reference, excluded: excluded, motion: motion,
-                                                 ticks: ticks),
+            lifting: WhoopLiftingDetector.detect(
+                hr: hr, restingBpm: reference,
+                excluded: sleeps.map { $0.effectiveStartTs...max($0.effectiveStartTs, $0.endTs) },
+                motion: motion, ticks: ticks,
+                activities: saved.map { $0.startTs...max($0.startTs, $0.endTs) }),
             ticks: ticks)
         liftingBoutStarts.formUnion(all.liftingStarts)
         return all.bouts

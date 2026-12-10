@@ -60,6 +60,21 @@ final class WhoopLiftingDetectorTests: XCTestCase {
         XCTAssertTrue(find(d, excluded: [t0...(t0 + 36 * 60)]).isEmpty)
     }
 
+    func testTheCoolDownBesideASavedActivityIsNotLifting() {
+        var d = Minutes()
+        sets(0, 30, into: &d)
+        // A run saved up to the minute the spikes start: its cool-down.
+        let run = (t0 - 40 * 60)...(t0 - 60)
+        let after = WhoopLiftingDetector.detect(hr: d.hr, restingBpm: 52, excluded: [], motion: d.motion,
+                                                ticks: d.ticks, activities: [run])
+        XCTAssertTrue(after.isEmpty, "15 minutes remain past those left out")
+        var later = Minutes()
+        sets(20, 56, into: &later)
+        let apart = WhoopLiftingDetector.detect(hr: later.hr, restingBpm: 52, excluded: [], motion: later.motion,
+                                                ticks: later.ticks, activities: [run])
+        XCTAssertEqual(apart.map { ($0.startSec - t0) / 60 }, [20], "20 minutes after the run it is its own session")
+    }
+
     func testALongBreakSplitsTwoSessions() {
         var d = Minutes()
         sets(0, 24, into: &d)
