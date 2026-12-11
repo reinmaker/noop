@@ -198,10 +198,18 @@ extension Repository {
         }
     }
 
+    /// The examples a stretch may be added from. Strength is left out: lifting has its own detector
+    /// (`WhoopLiftingDetector`), and a light session's average, steps and wrist motion look like much of an ordinary
+    /// afternoon. On 7 Dec 2026 a 21-minute stretch peaking at 104 bpm was added as Weightlifting because it
+    /// resembled that day's light session (peak 126).
+    nonisolated static func autoAddExamples(_ taught: [UnloggedActivity.Taught]) -> [UnloggedActivity.Taught] {
+        taught.filter { !MuscleLoad.isStrength($0.sport) }
+    }
+
     /// Save the stretches of the last two days that are shaped like a learned activity and have ended, under its
     /// type, as Yoop's own guess. Returns whether any was added.
     func addLearnedActivities() async -> Bool {
-        let taught = taughtActivities
+        let taught = Self.autoAddExamples(taughtActivities)
         guard taught.contains(where: \.wanted) else { return false }
         let now = Int(Date().timeIntervalSince1970)
         let signals = await activitySignals(from: now - 2 * 86_400, to: now)

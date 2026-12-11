@@ -71,6 +71,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Yoop: the iOS leg runs on an Intel image. In December 2026 jobs for GitHub's arm64 Macs waited 15 minutes
+        # without a runner and were cancelled, again and again. The Strand leg stays on arm64: on the Intel image the
+        # app that hosts StrandTests aborts at launch in Metal ("Target device architecture is nil").
         include:
           # #51: the macOS build must be universal — 'platform=macOS' on an Apple-Silicon runner thins to
           # arm64-only. Use the generic destination + explicit ARCHS so this CI verify catches an x86_64
@@ -85,7 +88,7 @@ jobs:
           - scheme: NOOPiOS
             destination: 'generic/platform=iOS Simulator'
             extra_args: ''
-            runner: macos-26
+            runner: macos-26-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v5
