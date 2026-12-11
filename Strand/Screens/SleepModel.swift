@@ -609,6 +609,17 @@ extension SleepModel {
         return last.map { Array(nights.suffix($0)) } ?? nights
     }
 
+    /// The window of the night that ended on `wakeDay` (a logical `yyyy-MM-dd` key), as `nightWindows` times it,
+    /// nil with none. Reads only the records near that day.
+    static func nightWindow(_ sleeps: [CachedSleepSession], wakeDay: String) -> (start: Int, end: Int)? {
+        func key(_ ts: Int) -> String { BodyVitalSigns.logicalDayKey(Date(timeIntervalSince1970: TimeInterval(ts))) }
+        let ends = sleeps.filter { key($0.endTs) == wakeDay }.map(\.endTs)
+        guard let first = ends.min(), let last = ends.max() else { return nil }
+        // A night split by a wake has an earlier record, which can end before the logical day turns.
+        let near = sleeps.filter { $0.endTs >= first - 12 * 3600 && $0.endTs <= last }
+        return nightWindows(near).last { key($0.end) == wakeDay }
+    }
+
     /// A record's first to last minute asleep, from its stage data; its own bounds when it has none.
     static func asleepWindow(_ s: CachedSleepSession) -> (start: Int, end: Int) {
         let asleep = SleepView.decodeSegments(s.stagesJSON, sessionStart: s.effectiveStartTs)?
